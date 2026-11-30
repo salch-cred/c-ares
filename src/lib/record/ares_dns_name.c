@@ -32,10 +32,16 @@
  * without limit. */
 #define ARES_MAX_INDIRS 128
 
+/* A previously written name that later names may point to (RFC 1035 4.1.4).
+ * Names are matched on their wire form rather than their escaped presentation
+ * text, so a match always covers whole labels and names that are spelled
+ * differently but equal on the wire (e.g. "\099om" and "com") match. */
 typedef struct {
-  char  *name;
-  size_t name_len;
-  size_t idx;
+  /* Wire form of the name: length-prefixed labels without the terminating
+   * zero octet, e.g. "\x07example\x03com". */
+  ares_buf_t *wire;
+  /* Offset of the name from the start of the DNS message */
+  size_t      idx;
 } ares_nameoffset_t;
 
 static void ares_nameoffset_free(void *arg)
@@ -44,18 +50,19 @@ static void ares_nameoffset_free(void *arg)
   if (off == NULL) {
     return; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
-  ares_free(off->name);
+  ares_buf_destroy(off->wire);
   ares_free(off);
 }
 
+/* Record the name whose wire form is in *wire, written at message offset idx,
+ * as a compression target.  If it is recorded, ownership of the buffer moves
+ * to the list and *wire is set to NULL; otherwise the caller still owns it. */
 static ares_status_t ares_nameoffset_create(ares_llist_t **list,
-                                            const char *name, size_t idx)
+                                            ares_buf_t **wire, size_t idx)
 {
-  ares_status_t      status;
   ares_nameoffset_t *off = NULL;
 
-  if (list == NULL || name == NULL || ares_strlen(name) == 0 ||
-      ares_strlen(name) > ARES_MAX_NAME_ESCAPED_LEN) {
+  if (list == NULL || wire == NULL || ares_buf_len(*wire) == 0) {
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
@@ -71,8 +78,7 @@ static ares_status_t ares_nameoffset_create(ares_llist_t **list,
     *list = ares_llist_create(ares_nameoffset_free);
   }
   if (*list == NULL) {
-    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    goto fail;            /* LCOV_EXCL_LINE: OutOfMemory */
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   off = ares_malloc_zero(sizeof(*off));
@@ -80,75 +86,19 @@ static ares_status_t ares_nameoffset_create(ares_llist_t **list,
     return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  off->name = ares_strdup(name);
-  if (off->name == NULL) {
-    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    goto fail;            /* LCOV_EXCL_LINE: OutOfMemory */
-  }
-
-  off->name_len = ares_strlen(off->name);
-  off->idx      = idx;
+  off->wire = *wire;
+  off->idx  = idx;
 
   if (ares_llist_insert_last(*list, off) == NULL) {
-    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-    goto fail;            /* LCOV_EXCL_LINE: OutOfMemory */
+    /* LCOV_EXCL_START: OutOfMemory */
+    off->wire = NULL; /* Still owned by the caller */
+    ares_nameoffset_free(off);
+    return ARES_ENOMEM;
+    /* LCOV_EXCL_STOP */
   }
 
+  *wire = NULL;
   return ARES_SUCCESS;
-
-/* LCOV_EXCL_START: OutOfMemory */
-fail:
-  ares_nameoffset_free(off);
-  return status;
-  /* LCOV_EXCL_STOP */
-}
-
-static const ares_nameoffset_t *ares_nameoffset_find(ares_llist_t *list,
-                                                     const char   *name)
-{
-  size_t                   name_len = ares_strlen(name);
-  ares_llist_node_t       *node;
-  const ares_nameoffset_t *longest_match = NULL;
-
-  if (list == NULL || name == NULL || name_len == 0) {
-    return NULL;
-  }
-
-  for (node = ares_llist_node_first(list); node != NULL;
-       node = ares_llist_node_next(node)) {
-    const ares_nameoffset_t *val = ares_llist_node_val(node);
-    size_t                   prefix_len;
-
-    /* Can't be a match if the stored name is longer */
-    if (val->name_len > name_len) {
-      continue;
-    }
-
-    /* Can't be the longest match if our existing longest match is longer */
-    if (longest_match != NULL && longest_match->name_len > val->name_len) {
-      continue;
-    }
-
-    prefix_len = name_len - val->name_len;
-
-    /* Due to DNS 0x20, lets not inadvertently mangle things, use case-sensitive
-     * matching instead of case-insensitive.  This may result in slightly
-     * larger DNS queries overall. */
-    if (!ares_streq(val->name, name + prefix_len)) {
-      continue;
-    }
-
-    /* We need to make sure if `val->name` is "example.com" that name is
-     * is separated by a label, e.g. "myexample.com" is not ok, however
-     * "my.example.com" is, so we look for the preceding "." */
-    if (prefix_len != 0 && name[prefix_len - 1] != '.') {
-      continue;
-    }
-
-    longest_match = val;
-  }
-
-  return longest_match;
 }
 
 static void ares_dns_labels_free_cb(void *arg)
@@ -368,100 +318,153 @@ done:
   return status;
 }
 
+/* Find the longest previously written name that equals a suffix of whole
+ * labels of the name whose wire form is in `wire`, which must be positioned at
+ * its start.  The wire form is walked one length-prefixed label at a time, so
+ * suffixes are only tried at label boundaries and a pointer always replaces a
+ * list of whole labels (RFC 1035 4.1.4); a root name has an empty wire form and
+ * so never matches.
+ *
+ * On return `wire` is positioned at the start of the matched suffix, or at its
+ * end if nothing matched.  `list` may be NULL, in which case nothing matches.
+ *
+ * Due to DNS 0x20, lets not inadvertently mangle things: the byte comparison
+ * is case-sensitive.  This may result in slightly larger DNS queries overall.
+ */
+static ares_status_t ares_nameoffset_find(ares_llist_t *list, ares_buf_t *wire,
+                                          const ares_nameoffset_t **match)
+{
+  *match = NULL;
+
+  while (ares_buf_len(wire) > 0) {
+    ares_llist_node_t *node;
+    unsigned char      label_len;
+    ares_status_t      status;
+
+    for (node = ares_llist_node_first(list); node != NULL;
+         node = ares_llist_node_next(node)) {
+      const ares_nameoffset_t *val = ares_llist_node_val(node);
+
+      if (ares_buf_peek_equal(wire, val->wire)) {
+        *match = val;
+        return ARES_SUCCESS;
+      }
+    }
+
+    /* Skip past this label's length octet and data */
+    status = ares_buf_fetch_bytes(wire, &label_len, 1);
+    if (status == ARES_SUCCESS) {
+      status = ares_buf_consume(wire, label_len);
+    }
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+  }
+
+  return ARES_SUCCESS;
+}
+
 ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
                                   ares_bool_t validate_hostname,
                                   const char *name)
 {
-  const ares_nameoffset_t *off = NULL;
-  size_t                   name_len;
-  size_t                   orig_name_len;
-  size_t                   pos    = ares_buf_len(buf);
-  ares_array_t            *labels = NULL;
-  char                     name_copy[ARES_MAX_NAME_ESCAPED_LEN + 1];
+  const ares_nameoffset_t *off        = NULL;
+  size_t                   pos        = ares_buf_len(buf);
+  size_t                   prefix_len = 0;
+  ares_array_t            *labels     = NULL;
+  ares_buf_t              *wire       = NULL;
+  size_t                   i;
   ares_status_t            status;
 
   if (buf == NULL || name == NULL) {
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
   }
 
-  /* Reject a name that wouldn't fit rather than letting ares_strcpy() silently
-   * truncate it into a different (or malformed) name */
-  if (ares_strlen(name) >= sizeof(name_copy)) {
+  /* No valid name has a longer escaped presentation form; reject it before
+   * doing any work on it */
+  if (ares_strlen(name) > ARES_MAX_NAME_ESCAPED_LEN) {
     return ARES_EBADNAME;
   }
 
   labels = ares_array_create(sizeof(ares_buf_t *), ares_dns_labels_free_cb);
   if (labels == NULL) {
-    return ARES_ENOMEM;
+    return ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
-  name_len      = ares_strcpy(name_copy, name, sizeof(name_copy));
-  orig_name_len = name_len;
-
-  /* Find longest match */
-  if (ctx != NULL) {
-    off = ares_nameoffset_find(ctx->namelist, name_copy);
-    if (off != NULL && off->name_len != name_len) {
-      /* truncate */
-      name_len            -= (off->name_len + 1);
-      name_copy[name_len]  = 0;
-    }
+  /* Split and validate the whole name before looking for a compression
+   * target, so every label is checked however the name ends up encoded */
+  status = ares_split_dns_name(labels, validate_hostname, name);
+  if (status != ARES_SUCCESS) {
+    goto done;
   }
 
-  /* Output labels */
-  if (off == NULL || off->name_len != orig_name_len) {
-    size_t i;
+  /* Build the wire form: length-prefixed labels, without the terminating
+   * zero octet (RFC 1035 3.1) */
+  wire = ares_buf_create();
+  if (wire == NULL) {
+    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
+    goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
+  }
 
-    status = ares_split_dns_name(labels, validate_hostname, name_copy);
+  for (i = 0; i < ares_array_len(labels); i++) {
+    ares_buf_t *lbuf = ares_dns_labels_get_at(labels, i);
+    size_t      len  = ares_buf_len(lbuf);
+
+    status = ares_buf_append_byte(wire, (unsigned char)(len & 0xFF));
     if (status != ARES_SUCCESS) {
-      goto done;
+      goto done; /* LCOV_EXCL_LINE: OutOfMemory */
     }
 
-    for (i = 0; i < ares_array_len(labels); i++) {
-      size_t               len  = 0;
-      const ares_buf_t    *lbuf = ares_dns_labels_get_at(labels, i);
-      const unsigned char *ptr  = ares_buf_peek(lbuf, &len);
-
-      status = ares_buf_append_byte(buf, (unsigned char)(len & 0xFF));
-      if (status != ARES_SUCCESS) {
-        goto done; /* LCOV_EXCL_LINE: OutOfMemory */
-      }
-
-      status = ares_buf_append(buf, ptr, len);
-      if (status != ARES_SUCCESS) {
-        goto done; /* LCOV_EXCL_LINE: OutOfMemory */
-      }
-    }
-
-    /* If we are NOT jumping to another label, output terminator */
-    if (off == NULL) {
-      status = ares_buf_append_byte(buf, 0);
-      if (status != ARES_SUCCESS) {
-        goto done; /* LCOV_EXCL_LINE: OutOfMemory */
-      }
-    }
-  }
-
-  /* Output name compression offset jump */
-  if (off != NULL) {
-    /* off->idx is guaranteed to fit in 14 bits: ares_nameoffset_create()
-     * refuses to record offsets beyond 0x3FFF, so the mask below never
-     * actually truncates. */
-    unsigned short u16 =
-      (unsigned short)0xC000 | (unsigned short)(off->idx & 0x3FFF);
-    status = ares_buf_append_be16(buf, u16);
+    /* ares_split_dns_name() guarantees labels of 1 to 63 octets */
+    status = ares_buf_fetch_bytes_into_buf(lbuf, wire, len);
     if (status != ARES_SUCCESS) {
       goto done; /* LCOV_EXCL_LINE: OutOfMemory */
     }
   }
 
-  /* Store pointer for future jumps as long as its not an exact match for
-   * a prior entry */
-  if (ctx != NULL && (off == NULL || off->name_len != orig_name_len) &&
-      name_len > 0) {
-    /* Use name, not the truncated name_copy.  Compression offsets are
-     * relative to the start of the message, not the buffer (RFC 1035 4.1.4) */
-    status = ares_nameoffset_create(&ctx->namelist, name, pos - ctx->msg_start);
+  /* Find longest match.  Afterwards the labels before the match (all of them
+   * if none) lie between the tag at the start of `wire` and its position. */
+  ares_buf_tag(wire);
+  status = ares_nameoffset_find(ctx != NULL ? ctx->namelist : NULL, wire, &off);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+  prefix_len = ares_buf_tag_length(wire);
+
+  /* Output the labels that precede the match */
+  status = ares_buf_tag_fetch_into_buf(wire, buf);
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  if (off != NULL) {
+    /* Output name compression offset jump.  off->idx is guaranteed to fit in
+     * 14 bits: ares_nameoffset_create() refuses to record offsets beyond
+     * 0x3FFF, so the mask below never actually truncates. */
+    unsigned short u16 =
+      (unsigned short)0xC000 | (unsigned short)(off->idx & 0x3FFF);
+    status = ares_buf_append_be16(buf, u16);
+  } else {
+    /* Not jumping to another name, output the terminator */
+    status = ares_buf_append_byte(buf, 0);
+  }
+  if (status != ARES_SUCCESS) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  /* Store the name for future jumps as long as it's not an exact match for a
+   * prior entry.  A root name has an empty wire form and is never stored: a
+   * pointer to it would be longer than the single zero octet.  Compression
+   * offsets are relative to the start of the message, not the buffer
+   * (RFC 1035 4.1.4). */
+  if (ctx != NULL && prefix_len > 0) {
+    /* Rewind so the stored wire form covers the whole name */
+    status = ares_buf_tag_rollback(wire);
+    if (status != ARES_SUCCESS) {
+      goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+    status =
+      ares_nameoffset_create(&ctx->namelist, &wire, pos - ctx->msg_start);
     if (status != ARES_SUCCESS) {
       goto done; /* LCOV_EXCL_LINE: OutOfMemory */
     }
@@ -470,6 +473,7 @@ ares_status_t ares_dns_name_write(ares_buf_t *buf, ares_dns_write_ctx_t *ctx,
   status = ARES_SUCCESS;
 
 done:
+  ares_buf_destroy(wire);
   ares_array_destroy(labels);
   return status;
 }
